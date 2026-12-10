@@ -1,0 +1,145 @@
+#!/bin/bash
+set -Eeuo pipefail
+CONFIG=/etc/sriov-vfs.conf
+
+[[ $EUID == 0 ]] || { echo 'This must be run as root!' >&2; exit 1; }
+
+PF_CONFIG=()
+
+PCI_MAPPING_PREFIX=sriov
+source "$CONFIG"
+
+### yes - this is a "hack" - didn't want to maintain a separate python file. ;)
+exec python3 - "$PCI_MAPPING_PREFIX" "$@" -- "${PF_CONFIG[@]}" <<'PYTHON'
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE = '/cluster/mapping/pci'
+SYS = Path('/sys/bus/pci/devices')
+
+def api(*args):
+    p = subprocess.run(['pvesh', *args], text=True, capture_output=True)
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip() or p.stdout.strip() or 'pvesh failed')
+    return json.loads(p.stdout) if p.stdout.strip() else None
+
+def get(path):
+    return api('get', path, '--output-format', 'json')
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+def fields(entry):
+    return dict(item.split('=', 1) for item in entry.split(','))
+
+def inventory(prefix, rows, node):
+    result = []
+    ports, paths = set(), set()
+    require(rows, 'No PF_CONFIG entries')
+    require(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]*', prefix), 'Invalid mapping prefix')
+    for row in rows:
+        pci, port, count = row.split()
+        port, count = int(port), int(count)
+        require(0 <= port <= 255 and 0 <= count <= 256, 'Invalid port/count')
+        require(port not in ports, f'Duplicate port {port}')
+        ports.add(port)
+        require(re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', pci), f'Invalid PCI address {pci}')
+        pf = SYS / pci
+        require(int((pf/'sriov_numvfs').read_text()) == count, f'{pci}: running VF count differs from configuration')
+        for idx in range(count):
+            vf = (pf/f'virtfn{idx}').resolve(strict=True)
+            require(vf.name not in paths, f'Duplicate VF {vf.name}')
+            paths.add(vf.name)
+            require((vf/'physfn').resolve(strict=True) == pf.resolve(strict=True), f'{vf.name}: wrong PF')
+            require((vf/'driver').resolve(strict=True).name == 'vfio-pci', f'{vf.name}: not bound to vfio-pci')
+            group = (vf/'iommu_group').resolve(strict=True)
+            require({p.name for p in (group/'devices').iterdir()} == {vf.name}, f'{vf.name}: IOMMU group is not exclusive')
+            def ident(a,b):
+                return ':'.join((vf/k).read_text().strip().removeprefix('0x') for k in (a,b))
+            entry = f'id={ident("vendor","device")},iommugroup={group.name},node={node},path={vf.name},subsystem-id={ident("subsystem_vendor","subsystem_device")}'
+            result.append((f'{prefix}-p{port}-vf{idx:02d}', entry))
+    return result
+
+def reconcile(name, entry, node, opts, cache):
+    for attempt in range(5):
+        current = cache.get(name)
+        if current is not None and not opts.dry_run:
+            local = [m for m in current['map'] if fields(m).get('node') == node]
+            if len(local) != 1 or fields(local[0]) != fields(entry):
+                cache.clear()
+                cache.update({m['id']: m for m in get(BASE)})
+                current = cache.get(name)
+        if current is None:
+            action = 'CREATE'
+            args = ['create', BASE, '--id', name, '--map', entry]
+        else:
+            maps = current['map']
+            local = [m for m in maps if fields(m).get('node') == node]
+            require(len(local) <= 1, f'{name}: multiple local entries; manual review required')
+            if local and fields(local[0]) == fields(entry):
+                print(f'UNCHANGED {name}')
+                return True
+            group_only = bool(local) and (
+                {k: v for k, v in fields(local[0]).items() if k != 'iommugroup'} ==
+                {k: v for k, v in fields(entry).items() if k != 'iommugroup'}
+            )
+            if local and not opts.update and not group_only:
+                print(f'CONFLICT {name}: {local[0]} -> {entry}', file=sys.stderr)
+                return False
+            action = ('UPDATE IOMMU GROUP' if group_only else 'UPDATE') if local else 'ADD NODE'
+            merged = [entry if m in local else m for m in maps] if local else maps + [entry]
+            require(current.get('digest'), f'{name}: missing digest')
+            args = ['set', f'{BASE}/{name}', '--digest', current['digest']]
+            for m in merged:
+                args += ['--map', m]
+        print(f'{action} {name}: {entry}')
+        if opts.dry_run:
+            return True
+        try:
+            api(*args, '--output-format', 'json')
+            return True
+        except RuntimeError as exc:
+            # Retry only if a fresh read proves the configuration changed.
+            fresh = {m['id']: m for m in get(BASE)}
+            cache.clear()
+            cache.update(fresh)
+            if current is None:
+                changed = name in fresh
+            else:
+                changed = name not in fresh or fresh[name].get('digest') != current['digest']
+            if not changed or attempt == 4:
+                raise exc
+            time.sleep(0.2 * (attempt + 1))
+    return False
+
+def main():
+    prefix = sys.argv[1]
+    sep = sys.argv.index('--', 2)
+    parser = argparse.ArgumentParser(description='Synchronise local SR-IOV PCI mappings')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--update', action='store_true')
+    opts = parser.parse_args(sys.argv[2:sep])
+    node = Path('/etc/pve/local').resolve(strict=True).name
+    status = get('/cluster/status')
+    cluster = next((s for s in status if s.get('type') == 'cluster'), None)
+    if cluster is not None and not int(cluster.get('quorate', 0)):
+        print('WARNING: cluster not quorate; mapping synchronisation skipped', file=sys.stderr)
+        return 2
+    desired = inventory(prefix, sys.argv[sep+1:], node)
+    cache = {m['id']: m for m in get(BASE)}
+    success = True
+    for name, entry in desired:
+        success = reconcile(name, entry, node, opts, cache) and success
+    return 0 if success else 1
+
+try:
+    sys.exit(main())
+except (ValueError, KeyError, OSError, RuntimeError) as exc:
+    sys.exit(f'[SR-IOV MAP] ERROR: {exc}')
+PYTHON
