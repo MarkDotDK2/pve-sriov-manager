@@ -1,0 +1,14 @@
+[Unit]
+Description=Initialize Intel SR-IOV Virtual Functions
+After=systemd-modules-load.service network-online.target
+Wants=network-online.target
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sriov-vfs-init
+RemainAfterExit=yes
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

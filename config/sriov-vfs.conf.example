@@ -1,0 +1,31 @@
+# Edit before enabling services.
+# Unique host ID (decimal 0..255)
+HOST_ID=0
+
+# Change MAC address prefix if needed - should use U/L bit set to 1.
+MAC_PREFIX="02:25"
+
+# Bind the VFs to vfio-pci
+BIND_VFIO=yes
+
+# VLAN 0 means no PF-assigned VLAN (guest VLAN-tagging allowed)
+# If set to a VLAN ID, untagged operation in the VM is needed.
+DEFAULT_VLAN=0
+
+# Reasonable default security settings
+DEFAULT_SPOOFCHK=on
+DEFAULT_TRUST=off
+
+PCI_MAPPING_PREFIX="sriov"
+
+# Identifies the physical NICs through: PCI address, logical port ID, VF count (decimal).
+PF_CONFIG=(
+    # "0000:7a:00.0   0   16"
+    # "0000:7a:00.1   1   16"
+)
+# Per-VF configuration settings (override the default values as needed)
+# Order is Physical port ID, VF index, VLAN, spoof check, trust setting, MAC (optional - if unset, uses deterministic MAC)
+VF_CONFIG=(
+    # "0 0 0 on on"
+    # "1 15 0 off on 02:25:fd:01:01:01"
+)

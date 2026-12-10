@@ -1,0 +1,14 @@
+[Unit]
+Description=Synchronize SR-IOV PCI Resource Mappings
+Requires=sriov-vfs.service pve-cluster.service
+After=sriov-vfs.service pve-cluster.service corosync.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sriov-vfs-map
+RemainAfterExit=yes
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

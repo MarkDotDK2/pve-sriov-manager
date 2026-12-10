@@ -1,0 +1,126 @@
+#!/bin/bash
+set -Eeuo pipefail
+CONFIG=/etc/sriov-vfs.conf
+[[ $EUID -eq 0 ]] || { echo 'You must run this script as root.' >&2; exit 1; }
+case ${1:-} in '') MODE=save;; --dry-run) MODE=preview;; *) echo 'Usage: sriov-vfs-save [--dry-run]' >&2; exit 1;; esac
+[[ $# -le 1 ]] || exit 1
+HOST_ID=0 MAC_PREFIX=02:25 BIND_VFIO=yes
+DEFAULT_VLAN=0 DEFAULT_SPOOFCHK=on DEFAULT_TRUST=off
+PF_CONFIG=() VF_CONFIG=()
+source "$CONFIG"
+export HOST_ID MAC_PREFIX DEFAULT_VLAN DEFAULT_SPOOFCHK DEFAULT_TRUST BIND_VFIO
+python3 - "$CONFIG" "$MODE" "${PF_CONFIG[@]}" <<'PY'
+import sys, os, re, json, subprocess, tempfile, shutil, datetime, difflib
+from pathlib import Path
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def main():
+    path = Path(sys.argv[1])
+    mode = sys.argv[2]
+    original = path.read_text()
+    host = int(os.environ['HOST_ID'])
+    prefix = os.environ['MAC_PREFIX'].lower()
+    defaults = (int(os.environ['DEFAULT_VLAN']), os.environ['DEFAULT_SPOOFCHK'], os.environ['DEFAULT_TRUST'])
+
+    require(0 <= host <= 255 and re.fullmatch(r'[0-9a-f]{2}:[0-9a-f]{2}', prefix) and int(prefix[:2],16)&3 == 2, 'Invalid MAC template found')
+    require(0 <= defaults[0] <= 4094 and all(x in ('on','off') for x in defaults[1:]), 'Invalid defaults detected')
+    require(len(sys.argv)>3, 'No PFs configured')
+    
+    pf_rows, vf_rows = [], []
+    seen_ports, seen_pcis, seen_macs = set(), set(), set()
+    
+    for entry in sys.argv[3:]:
+        pci, port, _ = entry.split()
+        pci, port = pci.lower(), int(port)
+    
+        require(re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]',pci) and 0 <= port <= 255, 'Invalid PF entry found')
+        require(port not in seen_ports and pci not in seen_pcis, 'Duplicate PF or ports.')
+    
+        seen_ports.add(port)
+        seen_pcis.add(pci)
+        pf = Path('/sys/bus/pci/devices') / pci
+        count = int((pf/'sriov_numvfs').read_text())
+        require(0 <= count <= 256, 'VF count set to out of range value')
+        require(count > 0, f'{pci}: zero VFs - not erasing saved saved configuration')
+    
+        iface, = (pf/'net').iterdir()
+        data, = json.loads(subprocess.check_output(['ip','-j','-d','link','show','dev',iface.name], text=True))
+        vfs = data.get('vfinfo_list', [])
+        require(sorted(v['vf'] for v in vfs)==list(range(count)), f'{pci}: incomplete VF inventory')
+
+        pf_rows.append(f'    "{pci}   {port}   {count}"')
+        
+        for v in sorted(vfs,key=lambda x:x['vf']):
+            idx = v['vf']
+            key = f'{pci} VF {idx}'
+            mac = (v.get('address') or v.get('mac') or '').lower()
+
+            require(re.fullmatch(r'([0-9a-f]{2}:){5}[0-9a-f]{2}',mac) and int(mac[:2],16)&3==2, f'{key}: unsupported MAC {mac}')
+            require(mac not in seen_macs, f'{key}: duplicate MAC {mac}')
+            seen_macs.add(mac)
+
+            tags = v.get('vlan_list', [])
+            require(len(tags)<=1, f'{key}: multiple VLANs unsupported')
+            tag = tags[0] if tags else v
+            
+            vlan = tag.get('vlan',0)
+            require(isinstance(vlan,int) and 0<=vlan<=4094 and tag.get('qos',0)==0 and tag.get('protocol',tag.get('vlan_proto','802.1Q')) in ('802.1Q','802.1q'), f'{key}: unsupported VLAN policy')
+
+            def switch(name):
+                value=v[name]
+                require(type(value) is bool or value in ('on','off'), f'{key}: unknown {name} value')
+                return 'on' if value is True or value=='on' else 'off'
+
+            spoof, trust = switch('spoofchk'), switch('trust')
+            expected=f'{prefix}:{host:02x}:{port:02x}:{idx:02x}:00'
+
+            if (vlan,spoof,trust) != defaults or mac != expected:
+                suffix='' if mac==expected else ' '+mac
+                vf_rows.append(f'    "{port} {idx} {vlan} {spoof} {trust}{suffix}"')
+
+        require(int((pf/'sriov_numvfs').read_text())==count, f'{pci}: VF count changed during capture')
+
+    updated=original
+
+    for name,rows in [('PF_CONFIG',pf_rows),('VF_CONFIG',vf_rows)]:
+        pattern=rf'(?m)^[ \t]*{name}=\([ \t]*\n[\s\S]*?^[ \t]*\)[ \t]*$'
+        updated,n=re.subn(pattern,lambda _:name+'=(\n'+'\n'.join(rows)+('\n' if rows else '')+')',updated)
+        require(n==1,f'Expected one multiline {name} array')
+
+    if updated==original:
+        print('Configuration already up to date.'); return
+
+    print(''.join(difflib.unified_diff(original.splitlines(True),updated.splitlines(True),fromfile=str(path),tofile='captured configuration')),end='')
+
+    if mode=='preview':
+        return
+
+    fd,tmp=tempfile.mkstemp(prefix='.sriov-vfs.',dir=path.parent)
+
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write(updated); f.flush(); os.fsync(f.fileno())
+        
+        subprocess.run(['bash','-n',tmp],check=True)
+        
+        require(path.read_text()==original,'Configuration change detected during capture')
+        
+        st=path.stat(); os.chown(tmp,st.st_uid,st.st_gid); os.chmod(tmp,st.st_mode & 0o777)
+        backup=path.with_name(path.name+'.bak.'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        
+        shutil.copy2(path,backup)
+        
+        os.replace(tmp,path)
+        
+        print(f'Saved {path}; backup: {backup}')
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+try:
+    main()
+except (ValueError, KeyError, OSError, subprocess.SubprocessError) as e:
+    sys.exit(f'[SR-IOV] ERROR: {e}')
+PY

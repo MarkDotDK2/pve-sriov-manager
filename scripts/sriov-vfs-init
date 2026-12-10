@@ -1,0 +1,174 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+CONFIG=/etc/sriov-vfs.conf
+SYSFS=/sys/bus/pci
+
+log() { printf '[SR-IOV] %s\n' "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+trap 'log "Failed at line $LINENO" >&2' ERR
+[[ $EUID -eq 0 ]] || die "Must be run as root"
+[[ -r "$CONFIG" ]] || die "Cannot run: Missing $CONFIG"
+
+HOST_ID=0
+MAC_PREFIX="02:25"
+BIND_VFIO=yes
+DEFAULT_VLAN=0
+DEFAULT_SPOOFCHK=on
+DEFAULT_TRUST=off
+PF_CONFIG=()
+VF_CONFIG=()
+source "$CONFIG"
+
+uint() { [[ "$1" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( $1 <= $2 )); }
+
+policy() {
+    uint "$1" 4094 || die "Invalid VLAN: $1"
+    [[ "$2" == on || "$2" == off ]] || die "Invalid spoofchk: $2"
+    [[ "$3" == on || "$3" == off ]] || die "Invalid trust: $3"
+}
+
+valid_mac() {
+    [[ "$1" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || die "Invalid MAC: $1"
+    (( (16#${1%%:*} & 3) == 2 )) || die "MAC must be locally administered unicast: $1"
+}
+
+uint "$HOST_ID" 255 || die "Invalid HOST_ID"
+[[ "$MAC_PREFIX" =~ ^[0-9a-fA-F]{2}:[0-9a-fA-F]{2}$ ]] || die "Invalid MAC_PREFIX"
+valid_mac "$MAC_PREFIX:00:00:00:00"
+
+[[ "$BIND_VFIO" == yes || "$BIND_VFIO" == no ]] || die "Invalid BIND_VFIO"
+policy "$DEFAULT_VLAN" "$DEFAULT_SPOOFCHK" "$DEFAULT_TRUST"
+(( ${#PF_CONFIG[@]} > 0 )) || die "No PFs configured"
+
+declare -A counts pcis ifaces current seen_pci overrides macs vlans spoofs trusts seen_mac
+ports=()
+
+# Validate the complete configuration before changing hardware.
+for entry in "${PF_CONFIG[@]}"; do
+    read -r PCI PORT_ID VF_COUNT EXTRA <<< "$entry"
+    [[ -z "$EXTRA" && "$PCI" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] || die "Invalid PF entry: $entry"
+    
+    PCI=${PCI,,}
+    uint "$PORT_ID" 255 || die "Invalid port ID"
+    uint "$VF_COUNT" 256 || die "Invalid VF count"
+    [[ ! ${counts[$PORT_ID]+x} && ! ${seen_pci[$PCI]+x} ]] || die "Duplicate PF or port: $entry"
+    
+    PF="$SYSFS/devices/$PCI"
+    [[ -w "$PF/sriov_numvfs" && -w "$PF/sriov_drivers_autoprobe" ]] || die "SR-IOV unavailable: $PCI"
+    MAX_VFS=$(cat "$PF/sriov_totalvfs")
+    CURRENT_VFS=$(cat "$PF/sriov_numvfs")
+    
+    (( VF_COUNT <= MAX_VFS )) || die "Too many VFs requested on $PCI"
+    
+    (( CURRENT_VFS == 0 || CURRENT_VFS == VF_COUNT )) || die "$PCI already has $CURRENT_VFS VFs"
+    
+    shopt -s nullglob
+    NETDEVS=("$PF"/net/*)
+    shopt -u nullglob
+    (( ${#NETDEVS[@]} == 1 )) || die "Cannot uniquely identify PF interface: $PCI"
+    
+    ports+=("$PORT_ID")
+    counts[$PORT_ID]=$VF_COUNT
+    pcis[$PORT_ID]=$PCI
+    ifaces[$PORT_ID]=$(basename "${NETDEVS[0]}")
+    current[$PORT_ID]=$CURRENT_VFS
+    seen_pci[$PCI]=1
+done
+for entry in "${VF_CONFIG[@]}"; do
+    read -r O_PORT O_VF O_VLAN O_SPOOF O_TRUST O_MAC EXTRA <<< "$entry"
+    
+    [[ -z "$EXTRA" ]] || die "Too many fields: $entry"
+    uint "$O_PORT" 255 && uint "$O_VF" 255 || die "Invalid VF override: $entry"
+    
+    [[ ${counts[$O_PORT]+x} ]] || die "Unknown port: $O_PORT"
+    (( O_VF < counts[$O_PORT] )) || die "VF index out of range: $entry"
+    policy "$O_VLAN" "$O_SPOOF" "$O_TRUST"
+    
+    if [[ -n "$O_MAC" ]]; then valid_mac "$O_MAC"; fi
+    
+    KEY="$O_PORT:$O_VF"
+    [[ ! ${overrides[$KEY]+x} ]] || die "Duplicate override: $KEY"
+    
+    overrides[$KEY]=1
+    vlans[$KEY]=$O_VLAN
+    spoofs[$KEY]=$O_SPOOF
+    trusts[$KEY]=$O_TRUST
+    macs[$KEY]=${O_MAC,,}
+done
+for PORT_ID in "${ports[@]}"; do
+    for (( VF=0; VF<counts[$PORT_ID]; VF++ )); do
+        KEY="$PORT_ID:$VF"
+        MAC=${macs[$KEY]:-$(printf '%s:%02x:%02x:%02x:00' "${MAC_PREFIX,,}" "$HOST_ID" "$PORT_ID" "$VF")}
+        [[ ! ${seen_mac[$MAC]+x} ]] || die "Duplicate MAC $MAC on $KEY and ${seen_mac[$MAC]}"
+        seen_mac[$MAC]=$KEY
+        macs[$KEY]=$MAC
+    done
+done
+if [[ "$BIND_VFIO" == yes ]]; then modprobe vfio-pci; fi
+for PORT_ID in "${ports[@]}"; do
+    PCI=${pcis[$PORT_ID]}
+    PF="$SYSFS/devices/$PCI"
+    IFACE=${ifaces[$PORT_ID]}
+    VF_COUNT=${counts[$PORT_ID]}
+    CURRENT_VFS=${current[$PORT_ID]}
+    
+    log "PF $PCI ($IFACE), port $PORT_ID"
+    log "Maximum VFs: $(cat "$PF/sriov_totalvfs")"
+    log "Requested VFs: $VF_COUNT"
+    
+    ### Disable autoprobe of generated VFs
+    echo 0 > "$PF/sriov_drivers_autoprobe"
+    
+    if (( CURRENT_VFS == 0 && VF_COUNT > 0 )); then
+        log "Creating $VF_COUNT VFs"
+        echo "$VF_COUNT" > "$PF/sriov_numvfs"
+    else
+        log "VF count already configured"
+    fi
+
+    for (( VF=0; VF<VF_COUNT; VF++ )); do
+        [[ -L "$PF/virtfn$VF" ]] || die "VF $VF not found on $PCI"
+    
+        VF_PATH=$(readlink -f "$PF/virtfn$VF")
+        VF_PCI=$(basename "$VF_PATH")
+        DRIVER=""
+        if [[ -L "$VF_PATH/driver" ]]; then DRIVER=$(basename "$(readlink -f "$VF_PATH/driver")"); fi
+        [[ -z "$DRIVER" || "$DRIVER" == vfio-pci ]] || die "$VF_PCI already bound to $DRIVER"
+    
+        KEY="$PORT_ID:$VF"
+        MAC=${macs[$KEY]}
+        VLAN=${vlans[$KEY]:-$DEFAULT_VLAN}
+        SPOOFCHK=${spoofs[$KEY]:-$DEFAULT_SPOOFCHK}
+        TRUST=${trusts[$KEY]:-$DEFAULT_TRUST}
+    
+        log "VF $VF ($VF_PCI): $MAC"
+        log "  VLAN=$VLAN spoofchk=$SPOOFCHK trust=$TRUST"
+    
+        ip link set dev "$IFACE" vf "$VF" mac "$MAC"
+        ip link set dev "$IFACE" vf "$VF" vlan "$VLAN"
+        ip link set dev "$IFACE" vf "$VF" spoofchk "$SPOOFCHK"
+        ip link set dev "$IFACE" vf "$VF" trust "$TRUST"
+    
+        if [[ "$BIND_VFIO" == yes ]]; then
+            [[ -L "$VF_PATH/iommu_group" ]] || die "No IOMMU group for $VF_PCI"
+    
+            echo vfio-pci > "$VF_PATH/driver_override"
+    
+            if [[ "$DRIVER" == vfio-pci ]]; then
+                log "  Already bound to vfio-pci"
+            else
+                echo "$VF_PCI" > "$SYSFS/drivers/vfio-pci/bind"
+    
+                [[ -L "$VF_PATH/driver" ]] || die "Driver binding failed for $VF_PCI"
+                DRIVER=$(basename "$(readlink -f "$VF_PATH/driver")")
+    
+                [[ "$DRIVER" == vfio-pci ]] || die "Unexpected driver: $DRIVER"
+    
+                log "  Bound to vfio-pci"
+            fi
+        fi
+    done
+done
+log "SR-IOV initialization completed successfully"
